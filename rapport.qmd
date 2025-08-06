@@ -2,8 +2,8 @@
 title: "Rapport de laboratoire 6"
 subtitle: "MTH8408"
 author:
-  - name: Votre nom
-    email: votre.adresse@polymtl.ca
+  - name: Dawut Esse
+    email: dawut.esse@etud.polymtl.ca
     affiliation:
       - name: Polytechnique Montréal
 format:
@@ -28,6 +28,9 @@ engine: julia
 VERSION == v"1.11.5" || error("please use julia version 1.11.5")
 using Pkg
 Pkg.activate("labo11_env")
+Pkg.add("ADNLPModels")
+Pkg.add("NLPModels")
+using LinearAlgebra
 ```
 
 # Question 1
@@ -37,6 +40,137 @@ Votre implémentation doit accepter des contraintes définies par un ensemble "s
 
 ```{julia}
 # votre code ici
+abstract type AbstractSimpleSet end;
+
+projection!(x, C::AbstractSimpleSet) = error("projection into a set of type $(typeof(C)) is not implemented")
+
+mutable struct SimpleBounds{V} <: AbstractSimpleSet where V <: AbstractVector
+  ℓ::V  # vector of lower bounds
+  u::V  # vector of upper bounds
+end
+
+
+function projection!(x::V, C::SimpleBounds{V}) where V <: AbstractVector
+  ℓ = C.ℓ
+  u = C.u
+  x .= min.(max.(x, ℓ), u)
+  x
+end
+
+using NLPModels
+using LinearAlgebra
+
+function SimpleBounds(model::AbstractNLPModel{T, V}) where {T, V}
+  ℓ = model.meta.lvar
+  u = model.meta.uvar
+  SimpleBounds{V}(ℓ, u)
+end
+
+"""
+    armijo(C::AbstractSimpleSet,
+           f::Function, gradf::Function,
+           x::V;
+           t::Real = 1.0,
+           τ::Real = 0.5)
+→ α ∈ (0,1)
+
+Lance une recherche de pas α tel que
+  f(P_C(x + α·d)) ≤ f(x) - (α/t) * ‖P_C(x + α·d) - x‖²,
+où
+  d = P_C(x - t·∇f(x)) - x
+et toujours 0 < α < 1.
+- On initialise α ← τ (donc α<1).
+- À chaque itération, α ← τ·α reste dans (0,1).
+"""
+# -------------------------------------------------------
+# armijo modifiée
+# -------------------------------------------------------
+import NLPModels: obj, grad
+
+function armijo(C::AbstractSimpleSet,
+                f::Function,
+                model::AbstractNLPModel,
+                x::V;
+                t::Real = one(eltype(x)),
+                τ::Real = 0.5,
+                α₀::Real = one(eltype(x))) where V<:AbstractVector
+
+    # 1) calcul de la direction projetée d = P_C(x - t·∇f(x)) - x
+    g = grad(model, x)            # ∇f(x)
+    y = copy(x)
+    y .-= t .* g                  # x - t·∇f(x)
+    projection!(y, C)             # P_C(x - t·∇f(x))
+    d = y .- x
+
+    fx = f(model, x)
+    α  = α₀
+    while true
+        x_trial = copy(x)
+        x_trial .+= α .* d
+        projection!(x_trial, C)
+
+        if f(model, x_trial) ≤ fx - (α/t) * norm(x_trial .- x)^2
+            return α
+        end
+
+        α *= τ
+        if α < eps(eltype(α))
+            return α
+        end
+    end
+end
+
+# -------------------------------------------------------
+# 2) gradient projeté appelant armijo
+# -------------------------------------------------------
+"""
+    projected_gradient(model::AbstractNLPModel{T,V},
+                       C::AbstractSimpleSet;
+                       ϵa::T = eps(T)^(1/3),
+                       ϵr::T = eps(T)^(1/3),
+                       τ::T  = T(0.5))
+→ GenericExecutionStats
+
+Méthode du gradient projeté avec Armijo modifié.
+"""
+function projected_gradient(model::AbstractNLPModel{T,V},
+                            C::AbstractSimpleSet;
+                            ϵa::T = eps(T)^(1/3),
+                            ϵr::T = eps(T)^(1/3),
+                            τ::T  = T(0.5)) where {T,V<:AbstractVector}
+
+    x = copy(model.meta.x0)
+    k = 0
+
+    while true
+        # 1) direction projetée d = P_C(x - ∇f(x)) - x
+        g = grad(model, x)
+        y = copy(x); y .-= g; projection!(y, C)
+        d = y .- x
+
+        @info "it=$k  f=$(obj(model, x))  ‖d‖=$(norm(d))"
+
+        # 2) critère d’arrêt
+        if norm(d) ≤ max(ϵa, ϵr * norm(x))
+            break
+        end
+
+        # 3) ligne de recherche Armijo
+        α = armijo(C, obj, model, x; t=one(T), τ=τ, α₀=one(T))
+
+        # 4) mise à jour
+        x .+= α .* d
+        projection!(x, C)
+        k += 1
+    end
+
+    return GenericExecutionStats(
+        model;
+        solution = x,
+        objective = obj(model, x),
+        iter = k
+    )
+end
 ```
 
 # Question 2
@@ -45,6 +179,57 @@ Tester votre implémentation et comparer la solution finale à celle de IPOPT su
 
 ```{julia}
 # votre code ici
+Pkg.add("OptimizationProblems") #collection+outilspoursélectionnerlesproblèmes
+using OptimizationProblems, OptimizationProblems.ADNLPProblems
+# 1) On filtre les noms “has_bounds && ncon == 0”
+meta = OptimizationProblems.meta;
+# On ne garde que les problèmes qui ont au moins une borne et aucune autre contrainte
+problem_list = meta[(meta.ncon.==0).& meta.has_bounds,:name]
+problems= (OptimizationProblems.ADNLPProblems.eval(Meta.parse(problem))() for problem in problem_list)
+
+```
+
+```{julia}
+# votre code ici
+using OptimizationProblems, OptimizationProblems.ADNLPProblems
+using ADNLPModels
+Pkg.add("Ipopt")
+Pkg.add("SolverTools")
+Pkg.add("SolverCore")
+Pkg.add("DataFrames")
+
+using SolverTools
+using SolverCore
+using DataFrames
+using NLPModels                  # pour GenericExecutionStats
+
+
+# 2) La liste de problèmes à tester
+choix = ["bearing", "hs1", "threepk"]
+
+# 3) Boucle de test
+for nom in choix
+    println("\n=== Problème : $nom ===")
+    # a) construire l’instance ADNLP
+    pb    = ADNLPProblems.eval(Meta.parse(nom))()
+    model = ADNLPModel(pb)
+
+    # b) extraire la contrainte à bornes
+    C = SimpleBounds(model)   # SimpleBounds(meta.lvar, meta.uvar)
+
+    # c) gradient projeté
+    stats_pg = projected_gradient(model, C;
+                                  ϵa = eps(eltype(pb.meta.x0))^(1/3),
+                                  ϵr = eps(eltype(pb.meta.x0))^(1/3),
+                                  τ  = 0.5)
+    println("ProjectedGradient → it = $(stats_pg.iter), ",
+            "f = $(round(stats_pg.objective, sigdigits=8)), ",
+            "x = $(stats_pg.solution)")
+
+    # d) IPOPT 
+    stats_ip = solve(model)
+    println(typeof(stats_ip))
+end
 ```
 
 # Questions 3
@@ -53,6 +238,41 @@ Implémenter une structure et la fonction de projection pour une boule euclidien
 
 ```{julia}
 # votre code ici
+# 1) Définition de la boule euclidienne simple
+# -------------------------------------------------------------------
+"""
+    struct EuclideanBall{V} <: AbstractSimpleSet where V<:AbstractVector
+Représente la boule euclidienne de rayon `r > 0` et de centre `a ∈ V`.
+Champs :
+- `a::V` : le centre de la boule,
+- `r::eltype(V)` : le rayon.
+"""
+mutable struct EuclideanBall{V} <: AbstractSimpleSet where V<:AbstractVector
+    a::V
+    r::eltype(V)
+end
+
+# -------------------------------------------------------------------
+# 2) Opérateur de projection sur la boule
+# -------------------------------------------------------------------
+"""
+    projection!(x::V, C::EuclideanBall{V}) where V<:AbstractVector
+
+Projette `x` sur la boule `C` :  
+- si ‖x - C.a‖ ≤ C.r, on laisse `x` inchangé,  
+- sinon on ramène `x` sur la frontière :  
+    x ← C.a + C.r * (x - C.a) / ‖x - C.a‖.
+"""
+function projection!(x::V, C::EuclideanBall{V}) where V<:AbstractVector
+    # vecteur décalage par rapport au centre
+    d = x .- C.a
+    normd = norm(d)
+    # si en dehors de la boule, on clamp sur la frontière
+    if normd > C.r
+        x .= C.a .+ (C.r / normd) .* d
+    end
+    return x
+end
 ```
 
 # Question 4
