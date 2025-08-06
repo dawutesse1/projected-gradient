@@ -197,15 +197,17 @@ Pkg.add("Ipopt")
 Pkg.add("SolverTools")
 Pkg.add("SolverCore")
 Pkg.add("DataFrames")
+Pkg.add("NLPModelsIpopt")
 
 using SolverTools
 using SolverCore
 using DataFrames
 using NLPModels                  # pour GenericExecutionStats
+using NLPModelsIpopt
 
 
 # 2) La liste de problèmes à tester
-choix = ["bearing", "hs1", "threepk"]
+choix = ["bearing","hs4","hs229"]
 
 # 3) Boucle de test
 for nom in choix
@@ -227,8 +229,8 @@ for nom in choix
             "x = $(stats_pg.solution)")
 
     # d) IPOPT 
-    stats_ip = solve(model)
-    println(typeof(stats_ip))
+    #stats_ip = NLPModelsIpopt.solve(model,max_iter = 600,tol = 1.0e-5)
+    #println(typeof(stats_ip))
 end
 ```
 
@@ -240,38 +242,16 @@ Implémenter une structure et la fonction de projection pour une boule euclidien
 # votre code ici
 # 1) Définition de la boule euclidienne simple
 # -------------------------------------------------------------------
-"""
-    struct EuclideanBall{V} <: AbstractSimpleSet where V<:AbstractVector
-Représente la boule euclidienne de rayon `r > 0` et de centre `a ∈ V`.
-Champs :
-- `a::V` : le centre de la boule,
-- `r::eltype(V)` : le rayon.
-"""
-mutable struct EuclideanBall{V} <: AbstractSimpleSet where V<:AbstractVector
-    a::V
-    r::eltype(V)
+struct EuclideanBall{T,V<:AbstractVector{T}} <: AbstractSimpleSet
+  a::V        # centre 
+  r::T        # rayon Δ
 end
 
-# -------------------------------------------------------------------
-# 2) Opérateur de projection sur la boule
-# -------------------------------------------------------------------
-"""
-    projection!(x::V, C::EuclideanBall{V}) where V<:AbstractVector
-
-Projette `x` sur la boule `C` :  
-- si ‖x - C.a‖ ≤ C.r, on laisse `x` inchangé,  
-- sinon on ramène `x` sur la frontière :  
-    x ← C.a + C.r * (x - C.a) / ‖x - C.a‖.
-"""
-function projection!(x::V, C::EuclideanBall{V}) where V<:AbstractVector
-    # vecteur décalage par rapport au centre
-    d = x .- C.a
-    normd = norm(d)
-    # si en dehors de la boule, on clamp sur la frontière
-    if normd > C.r
-        x .= C.a .+ (C.r / normd) .* d
-    end
-    return x
+function projection!(x::V, C::EuclideanBall{T,V}) where {T,V<:AbstractVector{T}}
+  d = x .- C.a
+  normd = norm(d)
+  normd > C.r && ( x .= C.a .+ (C.r / normd) .* d )
+  return x
 end
 ```
 
@@ -283,5 +263,97 @@ Expliquer.
 
 ```{julia}
 # votre code ici
+using NLPModels: obj, grad
+using LinearAlgebra: Symmetric
+using Random
+"""
+    projected_gradient(f, grad!, x0, C; ϵa=1e-6, ϵr=1e-6, τ=0.5)
+
+Minimise f(s) s.t. s ∈ C par gradient projeté + Armijo.
+
+# Arguments
+- `f(s)`        : fonction objectif
+- `grad!(buf,s)`: gradient in-place dans `buf`
+- `x0`          : point initial (Vector)
+- `C`           : ensemble convexe simple (SimpleBounds ou EuclideanBall)
+# Keywords
+- `ϵa, ϵr`      : tolérances d’arrêt
+- `τ`           : facteur de backtracking
+
+# Retour
+Un `GenericExecutionStats` avec `.solution`, `.objective`, `.iter`.
+"""
+function trust_region_subproblem(H::AbstractMatrix{T},
+                                 g::Vector{T},
+                                 Δ::T;
+                                 tol=1e-6,
+                                 τ=0.5,
+                                 maxiter=10_000) where T
+  # closures pour f et ∇f
+  f = s -> 0.5*dot(s, H*s) + dot(g, s)
+  function grad!(buf, s)
+    mul!(buf, H, s)
+    buf .+= g
+    return buf
+  end
+
+  # initialisation
+  n = length(g)
+  s = zeros(T, n)
+  buf = similar(s)
+  C = EuclideanBall(zeros(T,n), Δ)
+  k = 0
+
+  while k < maxiter
+    # direction projetée
+    grad!(buf, s)
+    y = copy(s); y .-= buf; projection!(y, C)
+    d = y .- s
+
+    # critère d’arrêt
+    if norm(d) < tol
+      break
+    end
+
+    # backtracking Armijo
+    α = one(T)
+    fs = f(s)
+    while true
+      s_trial = s .+ α .* d
+      projection!(s_trial, C)
+      if f(s_trial) ≤ fs - (α/one(T))*norm(s_trial .- s)^2
+        break
+      end
+      α *= τ
+    end
+
+    # mise à jour
+    s .= s .+ α .* d
+    projection!(s, C)
+    k += 1
+  end
+
+  return s, f(s), k
+end
+
+# -------------------------------------------------------------------
+# 3) Test sur le TR-subproblem euclidien
+# -------------------------------------------------------------------
+Random.seed!(42)
+n = 10
+Δ = 1.0
+A = randn(n,n); H = Symmetric((A + A')/2) .- I(n)
+g = randn(n)
+
+# définir f et grad! pour la quadratique
+f_tr(s) = 0.5 * dot(s, H*s) + dot(g, s)
+
+# appel
+s_star, f_star, iters = trust_region_subproblem(H, g, Δ; tol=1e-8, τ=0.5)
+
+println("Solution s*    = ", s_star)
+println("‖s*‖₂         = ", norm(s_star))
+println("m(s*)         = ", f_star)
+println("Itérations     = ", iters)
 ```
 
