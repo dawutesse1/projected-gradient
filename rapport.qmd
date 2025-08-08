@@ -66,22 +66,6 @@ function SimpleBounds(model::AbstractNLPModel{T, V}) where {T, V}
   SimpleBounds{V}(ℓ, u)
 end
 
-"""
-    armijo(C::AbstractSimpleSet,
-           f::Function, gradf::Function,
-           x::V;
-           t::Real = 1.0,
-           τ::Real = 0.5)
-→ α ∈ (0,1)
-
-Lance une recherche de pas α tel que
-  f(P_C(x + α·d)) ≤ f(x) - (α/t) * ‖P_C(x + α·d) - x‖²,
-où
-  d = P_C(x - t·∇f(x)) - x
-et toujours 0 < α < 1.
-- On initialise α ← τ (donc α<1).
-- À chaque itération, α ← τ·α reste dans (0,1).
-"""
 # -------------------------------------------------------
 # armijo modifiée
 # -------------------------------------------------------
@@ -123,16 +107,7 @@ end
 # -------------------------------------------------------
 # 2) gradient projeté appelant armijo
 # -------------------------------------------------------
-"""
-    projected_gradient(model::AbstractNLPModel{T,V},
-                       C::AbstractSimpleSet;
-                       ϵa::T = eps(T)^(1/3),
-                       ϵr::T = eps(T)^(1/3),
-                       τ::T  = T(0.5))
-→ GenericExecutionStats
 
-Méthode du gradient projeté avec Armijo modifié.
-"""
 function projected_gradient(model::AbstractNLPModel{T,V},
                             C::AbstractSimpleSet;
                             ϵa::T = eps(T)^(1/3),
@@ -183,9 +158,17 @@ Pkg.add("OptimizationProblems") #collection+outilspoursélectionnerlesproblèmes
 using OptimizationProblems, OptimizationProblems.ADNLPProblems
 # 1) On filtre les noms “has_bounds && ncon == 0”
 meta = OptimizationProblems.meta;
-# On ne garde que les problèmes qui ont au moins une borne et aucune autre contrainte
-problem_list = meta[(meta.ncon.==0).& meta.has_bounds,:name]
-problems= (OptimizationProblems.ADNLPProblems.eval(Meta.parse(problem))() for problem in problem_list)
+candidats = meta[(meta.ncon .== 0) .& meta.has_bounds, :name]
+
+# garder uniquement ceux dont lvar/uvar sont *toutes* finies
+names_finis = [name for name in candidats if begin
+    pb = ADNLPProblems.eval(Meta.parse(name))()
+    l, u = pb.meta.lvar, pb.meta.uvar
+    all(isfinite, l) && all(isfinite, u)
+end]
+
+println("Problèmes entièrement bornés : ", names_finis)
+
 
 ```
 
@@ -207,7 +190,7 @@ using NLPModelsIpopt
 
 
 # 2) La liste de problèmes à tester
-choix = ["bearing","hs4","hs229"]
+choix = ["hs110","hs45","hs229"]
 
 # 3) Boucle de test
 for nom in choix
@@ -260,100 +243,37 @@ end
 Minimiser une quadratique non convexe à $n = 10$ variables sur une boule euclidienne centrée à l'origine à la manière d'un sous-problème de région de confiance.
 Votre solution pourrait-elle être utilisée pour calculer un pas dans une méthode de région de confiance ?
 Expliquer.
+```{julia}
+meta = OptimizationProblems.meta
+noms10 = meta.name[(meta.nvar .== 10) .& (meta.ncon .== 0)]
+println(noms10)  # liste des problèmes à 10 variables sans autres contraintes
+```
+
 
 ```{julia}
 # votre code ici
-using NLPModels: obj, grad
+import NLPModels: obj, grad
 using LinearAlgebra: Symmetric
 using Random
-"""
-    projected_gradient(f, grad!, x0, C; ϵa=1e-6, ϵr=1e-6, τ=0.5)
-
-Minimise f(s) s.t. s ∈ C par gradient projeté + Armijo.
-
-# Arguments
-- `f(s)`        : fonction objectif
-- `grad!(buf,s)`: gradient in-place dans `buf`
-- `x0`          : point initial (Vector)
-- `C`           : ensemble convexe simple (SimpleBounds ou EuclideanBall)
-# Keywords
-- `ϵa, ϵr`      : tolérances d’arrêt
-- `τ`           : facteur de backtracking
-
-# Retour
-Un `GenericExecutionStats` avec `.solution`, `.objective`, `.iter`.
-"""
-function trust_region_subproblem(H::AbstractMatrix{T},
-                                 g::Vector{T},
-                                 Δ::T;
-                                 tol=1e-6,
-                                 τ=0.5,
-                                 maxiter=10_000) where T
-  # closures pour f et ∇f
-  f = s -> 0.5*dot(s, H*s) + dot(g, s)
-  function grad!(buf, s)
-    mul!(buf, H, s)
-    buf .+= g
-    return buf
-  end
-
-  # initialisation
-  n = length(g)
-  s = zeros(T, n)
-  buf = similar(s)
-  C = EuclideanBall(zeros(T,n), Δ)
-  k = 0
-
-  while k < maxiter
-    # direction projetée
-    grad!(buf, s)
-    y = copy(s); y .-= buf; projection!(y, C)
-    d = y .- s
-
-    # critère d’arrêt
-    if norm(d) < tol
-      break
-    end
-
-    # backtracking Armijo
-    α = one(T)
-    fs = f(s)
-    while true
-      s_trial = s .+ α .* d
-      projection!(s_trial, C)
-      if f(s_trial) ≤ fs - (α/one(T))*norm(s_trial .- s)^2
-        break
-      end
-      α *= τ
-    end
-
-    # mise à jour
-    s .= s .+ α .* d
-    projection!(s, C)
-    k += 1
-  end
-
-  return s, f(s), k
-end
-
-# -------------------------------------------------------------------
-# 3) Test sur le TR-subproblem euclidien
-# -------------------------------------------------------------------
-Random.seed!(42)
 n = 10
-Δ = 1.0
-A = randn(n,n); H = Symmetric((A + A')/2) .- I(n)
+Random.seed!(0)
+A = randn(n,n)
+H = Symmetric((A + A')/2) .- I(n)         # rend  H indéfini (non convexe)
 g = randn(n)
 
-# définir f et grad! pour la quadratique
-f_tr(s) = 0.5 * dot(s, H*s) + dot(g, s)
+f(x) = 0.5*dot(x, H*x) + dot(g, x)
 
-# appel
-s_star, f_star, iters = trust_region_subproblem(H, g, Δ; tol=1e-8, τ=0.5)
 
-println("Solution s*    = ", s_star)
-println("‖s*‖₂         = ", norm(s_star))
-println("m(s*)         = ", f_star)
-println("Itérations     = ", iters)
+x0 = zeros(n)
+model = ADNLPModel(f,x0)          # modèle NLPModels sans contraintes
+
+# 2) Boule euclidienne centrée à l’origine
+Δ = 1.0
+C = EuclideanBall(zeros(n), Δ)
+
+
+stats = projected_gradient(model, C; ϵa=eps(Float64)^(1/3),
+                                  ϵr=eps(Float64)^(1/3),
+                                  τ=0.5)
 ```
 
