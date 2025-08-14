@@ -107,6 +107,7 @@ end
 # -------------------------------------------------------
 # 2) gradient projeté appelant armijo
 # -------------------------------------------------------
+using Printf
 
 function projected_gradient(model::AbstractNLPModel{T,V},
                             C::AbstractSimpleSet;
@@ -123,7 +124,9 @@ function projected_gradient(model::AbstractNLPModel{T,V},
         y = copy(x); y .-= g; projection!(y, C)
         d = y .- x
 
-        @info "it=$k  f=$(obj(model, x))  ‖d‖=$(norm(d))"
+        fx = obj(model, x)
+        nd = norm(d)
+        @info @sprintf("it=%3d  f=%+.12f  ||d||=%.3e", k, fx, nd)
 
         # 2) critère d’arrêt
         if norm(d) ≤ max(ϵa, ϵr * norm(x))
@@ -187,10 +190,11 @@ using SolverCore
 using DataFrames
 using NLPModels                  # pour GenericExecutionStats
 using NLPModelsIpopt
+using Ipopt
 
 
 # 2) La liste de problèmes à tester
-choix = ["hs110","hs45","hs229"]
+choix = ["hs110","hs45","hs38"]
 
 # 3) Boucle de test
 for nom in choix
@@ -212,10 +216,12 @@ for nom in choix
             "x = $(stats_pg.solution)")
 
     # d) IPOPT 
-    #stats_ip = NLPModelsIpopt.solve(model,max_iter = 600,tol = 1.0e-5)
-    #println(typeof(stats_ip))
+    stats_ip = stats2 = ipopt(model, options=Dict("print_level"=>0))
+    println(stats_ip)
 end
 ```
+
+IPOPT > gradient projeté sur HS110, HS45, HS38 : plus rapide, plus robuste, meilleure stationnarité atteinte.
 
 # Questions 3
 
@@ -243,16 +249,9 @@ end
 Minimiser une quadratique non convexe à $n = 10$ variables sur une boule euclidienne centrée à l'origine à la manière d'un sous-problème de région de confiance.
 Votre solution pourrait-elle être utilisée pour calculer un pas dans une méthode de région de confiance ?
 Expliquer.
-```{julia}
-meta = OptimizationProblems.meta
-noms10 = meta.name[(meta.nvar .== 10) .& (meta.ncon .== 0)]
-println(noms10)  # liste des problèmes à 10 variables sans autres contraintes
-```
-
 
 ```{julia}
 # votre code ici
-import NLPModels: obj, grad
 using LinearAlgebra: Symmetric
 using Random
 n = 10
@@ -269,7 +268,7 @@ model = ADNLPModel(f,x0)          # modèle NLPModels sans contraintes
 
 # 2) Boule euclidienne centrée à l’origine
 Δ = 1.0
-C = EuclideanBall(zeros(n), Δ)
+C = EuclideanBall(x0, Δ)
 
 
 stats = projected_gradient(model, C; ϵa=eps(Float64)^(1/3),
@@ -277,3 +276,4 @@ stats = projected_gradient(model, C; ϵa=eps(Float64)^(1/3),
                                   τ=0.5)
 ```
 
+Oui : prendre la direction du gradient descendant −g, projeter le pas sur la boule de rayon Δ et choisir une longueur de pas qui réduit le modèle donne le pas de Cauchy — un pas faisable qui garantit une baisse minimale suffisante pour une méthode de région de confiance (donc c’est valide pour accepter/rejeter et mettre à jour Δ). Par contre, ce projected gradient ne “voit” pas la courbure négative, donc il est souvent plus conservateur (moins efficace) que des méthodes dédiées comme le CG tronqué ; bref, ça marche pour TR, mais c’est moins performant qu’un solveur qui exploite la courbure.
