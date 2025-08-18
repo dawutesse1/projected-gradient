@@ -157,6 +157,7 @@ Tester votre implémentation et comparer la solution finale à celle de IPOPT su
 
 ```{julia}
 # votre code ici
+using ADNLPModels
 Pkg.add("OptimizationProblems") #collection+outilspoursélectionnerlesproblèmes
 using OptimizationProblems, OptimizationProblems.ADNLPProblems
 # 1) On filtre les noms “has_bounds && ncon == 0”
